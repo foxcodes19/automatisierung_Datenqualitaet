@@ -208,5 +208,6 @@ KAL_LGS = zusammenführung_lag(dic, "01.07.2026 00:15:00", "01.11.2026 00:00:00"
     
 kal_Lags_LGS = kennzahlen_alle_lags(KAL_LGS)
 
+#Werden diese änderungen angezeigt?
 
-
+#ist das sogar live?
