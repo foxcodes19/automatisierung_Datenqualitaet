@@ -93,29 +93,36 @@ def _parse_timestamp(value: str) -> datetime:
 # 1. Einlesen der Rohdatei
 # ---------------------------------------------------------------------------
 
-# Spaltenpositionen (0 = Spalte A). Zuerst wird B/C verwendet, falls dort
-# keine Werte stehen, D/E.
-# Jeweils zuerst EGS, dann LGS: B = EGS, C = LGS bzw. D = EGS, E = LGS.
-COLS_BC = {"EGS": 1, "LGS": 2}
-COLS_DE = {"EGS": 3, "LGS": 4}
+# Spalte A (Index 0) = Zeitstempel. Danach werden alle Spalten ohne einen
+# einzigen Wert (ab Zeile 6 bis Dateiende) uebersprungen.
+# Die 1. Spalte mit Werten ist EGS, die 2. ist LGS.
 
 
 def _select_columns(path: Path, lines: list[str]) -> tuple[int, int]:
-    """Nimmt die Spalten B/C; sind diese leer, die Spalten D/E.
-    Enthalten beide Paare Werte -> Fehler.
+    """Sucht nach der Datumsspalte die ersten beiden Spalten, die mindestens
+    einen Wert enthalten. Eine Spalte gilt nur dann als leer, wenn sie ueber
+    alle Datenzeilen leer ist (fehlende Werte am Anfang sind erlaubt).
 
     Rueckgabe: (Spaltenindex EGS, Spaltenindex LGS)
     """
     data_lines = [l.split(";") for l in lines[5:] if l.strip()]
+    n_cols = max((len(p) for p in data_lines), default=0)
 
-    def has_data(cols: dict[str, int]) -> bool:
-        return any(len(p) > c and p[c].strip() != "" for p in data_lines for c in cols.values())
+    def has_data(c: int) -> bool:
+        return any(len(p) > c and p[c].strip() != "" for p in data_lines)
 
-    bc, de = has_data(COLS_BC), has_data(COLS_DE)
-    if bc and de:
-        raise ValueError(f"Datei {path.name}: Spalten B/C und D/E enthalten beide Werte - bitte Export pruefen.")
-    cols = COLS_DE if de else COLS_BC
-    return cols["EGS"], cols["LGS"]
+    filled = [c for c in range(1, n_cols) if has_data(c)]
+    if len(filled) < 2:
+        raise ValueError(
+            f"Datei {path.name}: weniger als 2 Spalten mit Werten gefunden "
+            f"(Spalten mit Werten: {filled}) - bitte Export pruefen."
+        )
+    if len(filled) > 2:
+        print(
+            f"WARNUNG ({path.name}): {len(filled)} Spalten mit Werten gefunden, "
+            f"verwendet werden Spalte {filled[0]} (EGS) und {filled[1]} (LGS)."
+        )
+    return filled[0], filled[1]
 
 
 def _customer_id_from_header(path: Path, header: list[str], col_egs: int, col_lgs: int) -> str:
@@ -140,6 +147,15 @@ def _customer_id_from_header(path: Path, header: list[str], col_egs: int, col_lg
     return customer_id
 
 
+#Richtige Reihenfolge für die Umstellung von Sommer auf Winterzeit
+def _sort_ts(df: pd.DataFrame) -> pd.DataFrame:
+    """Sortiert nach Zeitstempel (Index) und bei gleichem Zeitstempel nach Wdh."""
+    return (
+        df.reset_index()
+        .sort_values(["timestamp", "Wdh"], kind="stable")
+        .set_index("timestamp")
+    )
+
 def read_lastgang_file(path: Path) -> tuple[pd.DataFrame, str]:
     """Liest eine Lastgang-CSV ein und gibt (Daten, Kunden-ID) zurueck.
 
@@ -148,9 +164,7 @@ def read_lastgang_file(path: Path) -> tuple[pd.DataFrame, str]:
                    Zeitreihe, Spaltentitel)
         ab Zeile 6: "DD.MM.YYYY HH:MM;<Wert>;<Wert>[;<Wert>;<Wert>...]"
 
-    EGS/LGS werden aus den Spalten B/C gelesen, falls diese leer sind aus
-    D/E (siehe _select_columns).
-
+    
     Encoding ist cp1252 (Windows-1252), Zeilenenden CRLF, Dezimaltrennzeichen
     Punkt, leere Werte = noch nicht gemessen.
     """
