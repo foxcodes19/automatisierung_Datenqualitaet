@@ -16,24 +16,60 @@ print("Arbeitsverzeichnis:", os.getcwd())
 """
 Vergleich der Messdatenveränderung über die 5 Tage mit dem Ziel, Bestimmung ab welchem Tag die Datenqualität pro EVU auf einem guten Niveau ist"""
 
+ZEITZONE = "Europe/Zurich"
+
+
+def _eindeutiger_zeitindex(df):
+    """Wandelt den Index (timestamp, Wdh) in einen eindeutigen Zeitindex mit
+    Zeitzone um (Wdh=0 -> Sommerzeit, Wdh=1 -> Winterzeit).
+
+    Je nach Export sind bei der Zeitumstellung 02:00-02:45 (Uhrzeit) oder
+    02:15-03:00 (Intervall-Ende) doppelt - es wird die Variante verwendet,
+    die einen eindeutigen Zeitindex ergibt.
+    """
+    ts = df.index.get_level_values("timestamp")
+    sommerzeit = np.asarray(df.index.get_level_values("Wdh") == 0)
+
+    for verschiebung in (pd.Timedelta(0), pd.Timedelta(minutes=15)):
+        idx = (ts - verschiebung).tz_localize(
+            ZEITZONE, ambiguous=sommerzeit, nonexistent="shift_forward") + verschiebung
+        if idx.is_unique:
+            df = df.copy()
+            df.index = pd.DatetimeIndex(idx, name="timestamp")
+            return df
+
+    # Keine Variante eindeutig -> betroffene Zeitstempel anzeigen
+    doppelt = df.index[df.index.duplicated(keep=False)]
+    raise ValueError(f"Zeitindex nicht eindeutig, z.B.: {list(doppelt[:6])}")
 
 def zusammenführung_lag(pfad, start, ende, spalte):
     pfad = Path(pfad)
-    start, ende = pd.to_datetime(start,dayfirst=True), pd.to_datetime(ende,dayfirst=True)
-    einlesen = {"sep": ";", "index_col":"timestamp", "parse_dates":["timestamp"], "date_format": "%d.%m.%Y %H:%M:%S", "usecols":["timestamp", spalte]}
+    start, ende = pd.to_datetime(start, dayfirst=True), pd.to_datetime(ende, dayfirst=True)
+    einlesen = {"sep": ";", "parse_dates": ["timestamp"], "date_format": "%d.%m.%Y %H:%M:%S",
+                "usecols": ["timestamp", "Wdh", spalte]}
     dateien = {}
-    for lag in range(1,6):
-        dateien[f"T-{lag}"] = pd.read_csv(pfad/f"Messwerte_T-{lag}.csv",**einlesen)
-    dateien["Monatshistorie"] = pd.read_csv(pfad/"Messwerte_Monatshistorie.csv", **einlesen)
-    gesamt = pd.concat(dateien, axis=1, join="inner").sort_index()
-    gesamt.columns = [f"Messwerte_{lag}" for lag, sp in gesamt.columns]
-    gesamt = gesamt[(gesamt.index >= start) & (gesamt.index < ende)]
-    return gesamt
+    for lag in range(1, 6):
+        dateien[f"T-{lag}"] = pd.read_csv(pfad / f"Messwerte_T-{lag}.csv", **einlesen)
+    dateien["Monatshistorie"] = pd.read_csv(pfad / "Messwerte_Monatshistorie.csv", **einlesen)
+
+    # (timestamp, Wdh) als eindeutiger Schluessel
+    for name, d in dateien.items():
+        d["Wdh"] = d["Wdh"].fillna(0).astype(int)
+        dateien[name] = d.set_index(["timestamp", "Wdh"])[spalte]
+
+    gesamt = pd.concat(dateien, axis=1, join="inner")
+    gesamt.columns = [f"Messwerte_{lag}" for lag in gesamt.columns]
+
+    # Zeitraum filtern (start/ende ohne Zeitzone, wie bisher eingeben)
+    ts = gesamt.index.get_level_values("timestamp")
+    gesamt = gesamt[(ts >= start) & (ts < ende)]
+
+    return _eindeutiger_zeitindex(gesamt).sort_index()
 
 """#Test der Funktion
-dic = r"Q:\04_Aktuelle Produkte+Dienstleistungen\Strompool\21_Automatisierung\01_Kurzfristprognose\Daten\VP_Youtility_LOCALNET_AG-ST"
+dic = r"Q:\04_Aktuelle Produkte+Dienstleistungen\Strompool\21_Automatisierung\01_Kurzfristprognose\Daten\Localnet"
 test = zusammenführung_lag(dic,"01.07.2026 00:15:00", "01.09.2026 00:00:00", "LGS")
-test_egs = zusammenführung_lag(dic,"06.08.2026 00:15:00", "01.09.2026 00:00:00", "EGS")"""
+test_egs = zusammenführung_lag(dic,"01.07.2026 00:15:00", "01.09.2026 00:00:00", "EGS")"""
 
 
 def kurven_messwerte_lag (df,start,ende):
@@ -50,8 +86,8 @@ def kurven_messwerte_lag (df,start,ende):
     plt.tight_layout()
     return plt.show()
 
-#Test der Funktion
-"""kurven_abbildung = kurven_messwerte_lag(test_egs, "01.07.2026 00:15:00", "01.09.2026 00:00:00") """
+"""#Test der Funktion
+kurven_abbildung = kurven_messwerte_lag(test_egs, "01.07.2026 00:15:00", "01.09.2026 00:00:00")"""
 
 def veraenderung_lag_Referenz(df, referenz="Messwerte_Monatshistorie"):
     ref = df[referenz]
@@ -85,9 +121,8 @@ def veraenderung_lag_Referenz(df, referenz="Messwerte_Monatshistorie"):
     
     return prozent , zusammenfassung, zfs_tagesabweichung, abweichung_lag
 
-#Test der Funktion. Alle Auswertungen sind in Prozent!
-"""test_proz, test_zusammenfassung, test_tag = veraenderung_lag_Referenz(test)"""
-
+"""#Test der Funktion. Alle Auswertungen sind in Prozent!
+test_proz, test_zusammenfassung, test_tag, test_lag = veraenderung_lag_Referenz(test)"""
 
 
 #Auswertung der Datenqualität pro Lag
@@ -155,16 +190,12 @@ def durchlauf_strompool_zusammenführung(basispfad,start,ende,spalte):
     return ergebnisse
 
 daten_strompool = Path(r"Q:\04_Aktuelle Produkte+Dienstleistungen\Strompool\21_Automatisierung\01_Kurzfristprognose\Daten")
-startzeit = "01.07.2026 00:15:00"
+startzeit = "01.10.2026 00:15:00"
 endzeit = "01.11.2026 00:00:00"
 richtung = "LGS"
 
 
 Zusammenführung_Strompool_LGS = durchlauf_strompool_zusammenführung(daten_strompool, startzeit, endzeit, richtung)
-
-
-
-
 
 
 
@@ -294,3 +325,16 @@ for name, df in zfs_strompool_tag.items():
         fig.savefig(datei, dpi=150, bbox_inches="tight")
         print("Gespeichert:", datei)
 
+
+
+#Test, ob alles LGS Zeitreihen sind, sprich immer zuerst die EGS kommt
+
+for name, df in Zusammenführung_Strompool_LGS.items():
+    plt.figure(figsize=(15, 5))
+    plt.plot(df.index,df["Messwerte_T-1"],linewidth=0.5)
+    plt.xlabel("Zeit")
+    plt.ylabel("Leistung [kW]")
+    plt.title(f"Lastgang {name}")
+    plt.grid(True)
+    plt.tight_layout()
+    plt.show()
