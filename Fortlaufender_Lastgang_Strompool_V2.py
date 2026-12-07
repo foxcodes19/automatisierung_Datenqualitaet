@@ -35,6 +35,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
+import shutil
+
 
 
 # =============================================================================
@@ -149,10 +151,26 @@ def _customer_id_from_header(path: Path, header: list[str], col_egs: int, col_lg
 
 #Richtige Reihenfolge für die Umstellung von Sommer auf Winterzeit
 def _sort_ts(df: pd.DataFrame) -> pd.DataFrame:
-    """Sortiert nach Zeitstempel (Index) und bei gleichem Zeitstempel nach Wdh."""
+    """Sortiert nach Zeitstempel. Die doppelte Stunde der Zeitumstellung im
+    Herbst wird als Block sortiert: zuerst alle Werte der Sommerzeit (Wdh=0),
+    danach alle Werte der Winterzeit (Wdh=1)."""
+    d = df.reset_index()
+    d["Wdh"] = d["Wdh"].fillna(0).astype(int)
+
+    # Zeitstempel, die doppelt vorkommen (es gibt dazu einen Wert mit Wdh=1)
+    doppelt = d["timestamp"].isin(d.loc[d["Wdh"] > 0, "timestamp"])
+
+    # Hilfsschluessel: doppelte Zeitstempel bekommen alle den Beginn ihres
+    # Blocks (z.B. 02:15), damit sie zusammen bleiben; danach entscheidet Wdh
+    tag = d["timestamp"].dt.normalize()
+    d["_block"] = d["timestamp"]
+    d.loc[doppelt, "_block"] = (
+        d.loc[doppelt].groupby(tag[doppelt])["timestamp"].transform("min")
+    )
+
     return (
-        df.reset_index()
-        .sort_values(["timestamp", "Wdh"], kind="stable")
+        d.sort_values(["_block", "Wdh", "timestamp"], kind="stable")
+        .drop(columns="_block")
         .set_index("timestamp")
     )
 
@@ -297,27 +315,35 @@ def monthly_store_path(store_dir: Path) -> Path:
 def upsert_csv_store(path: Path, new_data: pd.DataFrame) -> pd.DataFrame:
     """Fuegt neue Zeitreihen-Werte in eine persistente CSV-Zeitreihe ein.
 
-    Bereits vorhandene Zeitstempel werden durch die neuen Werte ersetzt
-    (idempotent bei mehrfachem Verarbeiten derselben Datei bzw. bei
-    ueberlappenden Zeitraeumen zwischen aufeinanderfolgenden Dateien);
-    ansonsten wird einfach angehaengt. Speicherformat: CSV, damit die
-    Datei auch direkt in Excel oder einem Texteditor nachvollziehbar ist.
-
-    Generische Basisfunktion, die sowohl fuer die T-1..T-5 Lag-Speicher
-    als auch fuer den separaten Monats-Lastgang verwendet wird.
+    Ein Wert ist eindeutig durch (timestamp, Wdh) bestimmt - so bleibt die
+    doppelte Stunde bei der Zeitumstellung im Herbst erhalten. Bereits
+    vorhandene Werte werden durch die neuen ersetzt (idempotent).
     """
+    new_data = new_data.copy()
+    if "Wdh" not in new_data.columns:
+        new_data["Wdh"] = 0
+
     if path.exists():
-        existing = pd.read_csv(path, sep=";", index_col=0, parse_dates=True, date_format="%d.%m.%Y %H:%M:%S")
+        existing = pd.read_csv(path, sep=";", index_col=0, parse_dates=True,
+                               date_format="%d.%m.%Y %H:%M:%S")
         existing.index.name = "timestamp"
+        if "Wdh" not in existing.columns:          # aeltere Speicherdateien ohne Wdh
+            existing["Wdh"] = 0
+        existing["Wdh"] = existing["Wdh"].fillna(0).astype(int)
         combined = pd.concat([existing, new_data])
-        combined = combined[~combined.index.duplicated(keep="last")].sort_index()
     else:
-        combined = new_data.sort_index()
+        combined = new_data
+
+    combined = (
+        combined.reset_index()
+        .drop_duplicates(subset=["timestamp", "Wdh"], keep="last")
+        .set_index("timestamp")
+    )
+    combined = _sort_ts(combined)
 
     path.parent.mkdir(parents=True, exist_ok=True)
     combined.to_csv(path, sep=";", decimal=".", date_format="%d.%m.%Y %H:%M:%S")
     return combined
-
 
 def upsert_lag_store(store_dir: Path, lag: int, new_data: pd.DataFrame) -> pd.DataFrame:
     """Fuegt neue Tageswerte in die persistente Lag-Zeitreihe T-{lag} ein."""
@@ -415,126 +441,101 @@ class CustomerMapping:
 # 4. Orchestrierung
 # ---------------------------------------------------------------------------
 
-def classify_file(df: pd.DataFrame) -> str:
-    """Unterscheidet die taegliche 5-Tage-Datei von der monatlichen
-    3-Monats-Datei anhand der Anzahl unterschiedlicher Kalendertage in der
-    Datei (robust, unabhaengig vom Dateinamen).
+def _verarbeitungs_reihenfolge(path: Path):
+    """Aelteste Dateien zuerst (Datum+Uhrzeit aus dem Dateinamen), damit bei
+    Ueberschneidungen immer die neueste Datei das letzte Wort hat.
+    Dateien ohne Datum im Namen kommen am Schluss."""
+    m = FILENAME_DATE_RE.search(path.stem)
+    if m:
+        return (0, m.group(1) + m.group(2), path.name)
+    return (1, "", path.name)
 
-    Gibt "monthly" zurueck, wenn mehr als MONTHLY_MIN_DAYS Tage enthalten
-    sind, sonst "daily".
+
+def _archivieren(path: Path, archive_dir: Path) -> None:
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    ziel = archive_dir / path.name
+    if ziel.exists():          # gleiche Datei erneut verarbeitet -> ueberschreiben
+        ziel.unlink()
+    shutil.move(str(path), str(ziel))
+
+
+def process_file(path: Path, mapping: CustomerMapping, store_root: Path,
+                 archive_dir: Path | None, archivieren: bool = True) -> str:
+    """Verarbeitet eine Rohdatei. Rueckgabe: Status
+    ("taeglich", "monatlich", "unbekannt")."""
+    df, instanz = read_lastgang_file(path)
+
+    # --- Zuordnung Instanz -> EVU ---
+    evu = mapping.get_evu(instanz)
+    if evu is None:
+        if mapping.add_unknown(instanz):
+            print(f"NEU: Instanz '{instanz}' in {mapping.path.name} eingetragen - bitte EVU ergaenzen.")
+        print(f"  {path.name}: Instanz '{instanz}' ohne EVU -> bleibt im Input-Ordner.")
+        return "unbekannt"
+
+    evu_dir = store_root / _safe_folder_name(evu)
+
+    # --- Tagesdatei oder Monatsdatei? ---
+    n_tage = len({delivery_day(ts) for ts in df.index})
+
+    if n_tage >= MONTHLY_MIN_DAYS:
+        upsert_csv_store(monthly_store_path(evu_dir), df)
+        status = "monatlich"
+        print(f"  {path.name}: Monatsdatei ({n_tage} Tage) -> {evu}/{MONTHLY_STORE_FILENAME}")
+    else:
+        erstellt = infer_creation_date(path, df)
+        teile = split_by_lag(df, erstellt)
+        for lag, teil in teile.items():
+            upsert_lag_store(evu_dir, lag, teil)
+        status = "taeglich"
+        lags = ", ".join(f"T-{l}" for l in teile) or "keine (nur leere Tage)"
+        print(f"  {path.name}: Tagesdatei vom {erstellt:%d.%m.%Y} -> {evu}: {lags}")
+
+    if archivieren:
+        _archivieren(path, archive_dir)
+    return status
+
+
+def run(input_dir: Path = INPUT_DIR, store_root: Path = STORE_DIR,
+        archive_dir: Path | None = ARCHIVE_DIR, archivieren: bool = True) -> dict:
+    """Verarbeitet alle CSV-Dateien im Input-Ordner.
+
+    archivieren=False: Dateien bleiben im Input-Ordner liegen (zum Testen).
     """
-    n_days = len(set(delivery_day(ts) for ts in df.index))
-    return "monthly" if n_days > MONTHLY_MIN_DAYS else "daily"
+    archive_dir = Path(archive_dir) if archive_dir is not None else input_dir / "processed"
+    mapping = CustomerMapping(MAPPING_FILE)
 
+    dateien = sorted(input_dir.glob("*.csv"), key=_verarbeitungs_reihenfolge)
+    print(f"{len(dateien)} Datei(en) in {input_dir} gefunden.")
 
-def process_file(input_path: Path, store_dir: Path, creation_date: date | None = None, df: pd.DataFrame | None = None) -> dict[int, pd.DataFrame]:
-    """Verarbeitet die taegliche 5-Tage-Datei in die T-1..T-5 Lag-Speicher."""
-    if df is None:
-        df = read_lastgang_csv(input_path)
-    if creation_date is None:
-        creation_date = infer_creation_date(input_path, df)
+    zusammenfassung = {"taeglich": 0, "monatlich": 0, "unbekannt": 0, "fehler": 0}
+    fehler_liste = []
 
-    by_lag = split_by_lag(df, creation_date)
-
-    updated = {}
-    for lag, subset in by_lag.items():
-        updated[lag] = upsert_lag_store(store_dir, lag, subset)
-
-    return updated
-
-
-def process_monthly_file(input_path: Path, store_dir: Path, df: pd.DataFrame | None = None) -> pd.DataFrame:
-    """Verarbeitet die monatliche 3-Monats-Datei in den separaten,
-    fortlaufenden Monats-Lastgang (Messwerte_Monatshistorie.csv).
-
-    Im Unterschied zu den T-1..T-5 Lag-Speichern wird hier NICHT nach Lag
-    aufgeteilt, sondern die komplette Zeitreihe der Datei direkt in den
-    einen durchlaufenden Speicher eingepflegt (Upsert nach Zeitstempel,
-    ueberlappende Zeitraeume mit fruiheren Monatsdateien werden dabei
-    automatisch aktualisiert statt dupliziert).
-    """
-    if df is None:
-        df = read_lastgang_csv(input_path)
-    return upsert_csv_store(monthly_store_path(store_dir), df)
-
-
-def _report(input_name: str, store_dir: Path, updated: dict[int, pd.DataFrame]):
-    if not updated:
-        print(f"{input_name}: keine Tage mit Messwerten gefunden - nichts eingepflegt.")
-        return
-    print(f"Datei verarbeitet: {input_name}")
-    for lag in sorted(updated):
-        df = updated[lag]
-        n_days = len(set(delivery_day(ts) for ts in df.index))
-        print(
-            f"  T-{lag}: {store_path(store_dir, lag)} "
-            f"-> {len(df)} Zeilen, {n_days} Tage, "
-            f"Zeitraum {df.index.min()} bis {df.index.max()}"
-        )
-
-
-def _report_monthly(input_name: str, store_dir: Path, updated_df: pd.DataFrame):
-    n_days = len(set(delivery_day(ts) for ts in updated_df.index))
-    print(f"Monatsdatei verarbeitet: {input_name}")
-    print(
-        f"  Monatshistorie: {monthly_store_path(store_dir)} "
-        f"-> {len(updated_df)} Zeilen, {n_days} Tage, "
-        f"Zeitraum {updated_df.index.min()} bis {updated_df.index.max()}"
-    )
-
-
-def process_input_dir(input_dir: Path, store_dir: Path, archive_dir: Path, creation_date: date | None = None):
-    """Verarbeitet alle *.csv-Dateien direkt in input_dir (nicht rekursiv).
-
-    Jede Datei wird anhand ihrer Kunden-ID (Zeile 1, "Instanz") automatisch
-    ihrem eigenen Unterordner in store_dir und archive_dir zugeordnet:
-        store_dir/<kunde>/Messwerte_T-1.csv ...
-        archive_dir/<kunde>/<dateiname>.csv
-
-    So laufen beliebig viele Kunden mit derselben Logik durch, ohne dass
-    man Dateien manuell sortieren muss.
-    """
-    csv_files = sorted(input_dir.glob("*.csv"))
-
-    if not csv_files:
-        print(f"Keine neuen CSV-Dateien in {input_dir} gefunden.")
-        return
-
-    for f in csv_files:
+    for path in dateien:
         try:
-            customer_id = extract_customer_id(f)
-        except ValueError as e:
-            print(f"UEBERSPRUNGEN ({f.name}): {e}")
-            continue
+            status = process_file(path, mapping, store_root, archive_dir, archivieren)
+            zusammenfassung[status] += 1
+        except PermissionError as e:
+            # typisch: Speicher-CSV ist gerade in Excel geoeffnet
+            zusammenfassung["fehler"] += 1
+            fehler_liste.append((path.name, f"Datei gesperrt (in Excel offen?): {e.filename}"))
+        except Exception as e:
+            zusammenfassung["fehler"] += 1
+            fehler_liste.append((path.name, f"{type(e).__name__}: {e}"))
 
-        customer_store_dir = store_dir / customer_id
-        customer_archive_dir = archive_dir / customer_id
-        customer_archive_dir.mkdir(parents=True, exist_ok=True)
+    print("\n=== Zusammenfassung ===")
+    print(f"Tagesdateien:   {zusammenfassung['taeglich']}")
+    print(f"Monatsdateien:  {zusammenfassung['monatlich']}")
+    print(f"Ohne EVU:       {zusammenfassung['unbekannt']}  (bleiben im Input-Ordner)")
+    print(f"Fehler:         {zusammenfassung['fehler']}  (bleiben im Input-Ordner)")
+    for name, grund in fehler_liste:
+        print(f"  - {name}: {grund}")
 
-        df = read_lastgang_csv(f)
-        art = classify_file(df)
-
-        if art == "monthly":
-            updated_monthly = process_monthly_file(f, customer_store_dir, df=df)
-            _report_monthly(f"{f.name} [{customer_id}]", customer_store_dir, updated_monthly)
-        else:
-            updated = process_file(f, customer_store_dir, creation_date, df=df)
-            _report(f"{f.name} [{customer_id}]", customer_store_dir, updated)
-
-        target = customer_archive_dir / f.name
-        if target.exists():
-            # Kollision vermeiden, falls Datei mit gleichem Namen schon archiviert ist
-            target = customer_archive_dir / f"{f.stem}_{datetime.now():%Y%m%d%H%M%S}{f.suffix}"
-        f.rename(target)
-        print(f"  -> archiviert nach {target}")
+    return zusammenfassung
 
 
-
-
-# =============================================================================
-# AUSFUEHRUNG - hier muss nichts geaendert werden
-# =============================================================================
-
+# ---------------------------------------------------------------------------
+# 5. Ausfuehrung
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    _archive_dir = ARCHIVE_DIR or (INPUT_DIR / "processed")
-    process_input_dir(INPUT_DIR, STORE_DIR, _archive_dir)
+    run()        
