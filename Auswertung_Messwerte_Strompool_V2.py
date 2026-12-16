@@ -324,7 +324,7 @@ for name, df in Zusammenführung_Strompool.items():
 
 "Grafik für alle erstellen lassen"
 #Soll die Grafik gespeichert werden oder nicht?
-grafik_speichern = False
+grafik_speichern = True
 heute = pd.Timestamp.today().strftime("%Y%m%d") 
 
 for name, df in zfs_strompool_tag.items():
@@ -349,7 +349,7 @@ for name, df in zfs_strompool_tag.items():
 
 for name, df in Zusammenführung_Strompool.items():
     plt.figure(figsize=(15, 5))
-    plt.plot(df.index,df["Messwerte_T-1"],linewidth=0.5)
+    plt.plot(df.index,df["Messwerte_Monatshistorie"],linewidth=0.5)
     plt.xlabel("Zeit")
     plt.ylabel("Leistung [kW]")
     plt.title(f"Lastgang {name}")
