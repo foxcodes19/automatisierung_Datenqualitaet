@@ -190,8 +190,8 @@ def durchlauf_strompool_zusammenführung(basispfad,start,ende,spalte):
     return ergebnisse
 
 daten_strompool = Path(r"Q:\04_Aktuelle Produkte+Dienstleistungen\Strompool\21_Automatisierung\01_Kurzfristprognose\Daten")
-startzeit = "01.10.2026 00:15:00"
-endzeit = "01.11.2026 00:00:00"
+startzeit = "01.07.2026 00:15:00"
+endzeit = "01.12.2026 00:00:00"
 richtung = "LGS"
 
 
@@ -288,7 +288,7 @@ def heatmap_abweichungen(name, df):
 
 daten_strompool = Path(r"Q:\04_Aktuelle Produkte+Dienstleistungen\Strompool\21_Automatisierung\01_Kurzfristprognose\Daten")
 startzeit = "01.07.2026 00:15:00"
-endzeit = "01.10.2026 00:00:00"
+endzeit = "01.12.2026 00:00:00"
 richtung = "LGS"
 
 Zusammenführung_Strompool = durchlauf_strompool_zusammenführung(daten_strompool, startzeit, endzeit, richtung)
