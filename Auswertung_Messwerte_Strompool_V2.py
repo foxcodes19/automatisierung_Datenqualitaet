@@ -57,7 +57,7 @@ def zusammenführung_lag(pfad, start, ende, spalte):
         d["Wdh"] = d["Wdh"].fillna(0).astype(int)
         dateien[name] = d.set_index(["timestamp", "Wdh"])[spalte]
 
-    gesamt = pd.concat(dateien, axis=1, join="inner")
+    gesamt = pd.concat(dateien, axis=1, join="outer")
     gesamt.columns = [f"Messwerte_{lag}" for lag in gesamt.columns]
 
     # Zeitraum filtern (start/ende ohne Zeitzone, wie bisher eingeben)
@@ -66,8 +66,8 @@ def zusammenführung_lag(pfad, start, ende, spalte):
 
     return _eindeutiger_zeitindex(gesamt).sort_index()
 
-"""#Test der Funktion
-dic = r"Q:\04_Aktuelle Produkte+Dienstleistungen\Strompool\21_Automatisierung\01_Kurzfristprognose\Daten\Localnet"
+#Test der Funktion
+"""dic = r"Q:\04_Aktuelle Produkte+Dienstleistungen\Strompool\21_Automatisierung\01_Kurzfristprognose\Daten\Riggisberg"
 test = zusammenführung_lag(dic,"01.07.2026 00:15:00", "01.09.2026 00:00:00", "LGS")
 test_egs = zusammenführung_lag(dic,"01.07.2026 00:15:00", "01.09.2026 00:00:00", "EGS")"""
 
@@ -93,80 +93,91 @@ def veraenderung_lag_Referenz(df, referenz="Messwerte_Monatshistorie"):
     ref = df[referenz]
     lags = df.drop(columns=referenz)
 
-    prozent = lags.sub(ref, axis=0).abs().div(ref.replace(0,np.nan), axis=0)*100
+    prozent = lags.sub(ref, axis=0).abs().div(ref.replace(0, np.nan), axis=0) * 100
     prozent = prozent.round(2)
-    zusammenfassung = (lags.sum() - ref.sum()) / ref.sum()*100
-        
-    #Zusammenfassung pro Tag - Intervall um 15 Minuten verschieben
+
+    # min_count=1 -> NaN statt 0, wenn keine Werte vorhanden
+    ref_summe = ref.sum(min_count=1)
+    zusammenfassung = (lags.sum(min_count=1) - ref_summe) / ref_summe * 100
+
+    # Zusammenfassung pro Tag - Intervall um 15 Minuten verschieben
     korrektur_zi = df.copy()
     korrektur_zi.index = korrektur_zi.index - pd.Timedelta(minutes=15)
-    
-    #Zusammenfassung pro Tag - Intervall um 15 Minuten verschieben für Abweichung
+
+    # Zusammenfassung pro Tag - Intervall um 15 Minuten verschieben für Abweichung
     lags.index = lags.index - pd.Timedelta(minutes=15)
     ref.index = ref.index - pd.Timedelta(minutes=15)
-    
+
     abweichung_lag = lags.sub(ref, axis=0).abs()
-    
-    #Abweichung Tag absolut
-    tagessumme_abweichung_abs = abweichung_lag.resample("D").sum()/4
 
-    #resample spezialform an Befehl von groupby (pandas) für Zeitreihen, deshalb hier effizienter. Wichtigsten Zeitabschnitte sind "15min", "h", "D", "W", "MS"
-    #Zeilen ohne Daten werden ebenfalls abgebildet und verschwinden nicht
-    tagessumme = korrektur_zi.resample("D").sum()/4
-    
-    tagessumme_ref = tagessumme[referenz]
-    
-    zfs_tagesabweichung = tagessumme_abweichung_abs.div(tagessumme_ref, axis=0)*100
+    # Abweichung Tag absolut
+    tagessumme_abweichung_abs = abweichung_lag.resample("D").sum(min_count=1) / 4
+
+    # Tagessummen (leere Tage -> NaN)
+    tagessumme = korrektur_zi.resample("D").sum(min_count=1) / 4
+    tagessumme_ref = tagessumme[referenz].replace(0, np.nan)
+
+    zfs_tagesabweichung = tagessumme_abweichung_abs.div(tagessumme_ref, axis=0) * 100
     zfs_tagesabweichung = zfs_tagesabweichung.round(2)
-    
-    return prozent , zusammenfassung, zfs_tagesabweichung, abweichung_lag
 
-"""#Test der Funktion. Alle Auswertungen sind in Prozent!
-test_proz, test_zusammenfassung, test_tag, test_lag = veraenderung_lag_Referenz(test)"""
+    return prozent, zusammenfassung, zfs_tagesabweichung, abweichung_lag
+
+"#Test der Funktion. Alle Auswertungen sind in Prozent!"
+#test_proz, test_zusammenfassung, test_tag, test_lag = veraenderung_lag_Referenz(test)
 
 
 #Auswertung der Datenqualität pro Lag
 
-def kennzahlen_versaende_lag(lag, ref):
-    #nur Werte vergleichen, wo die Lastgänge und Referenz einen Wert haben
-    paar = pd.concat({"lag": lag, "ref": ref}, axis=1).dropna()
+def kennzahlen_versaende_lag(lag, ref, alle_lags):
+    alle = pd.concat({"lag": lag, "ref": ref}, axis=1)
+    paar = alle.dropna()
     n = len(paar)
-    soll = len(ref)
-    fehlend = int((lag.isna() & ref.notna()).sum())
-    if n==0 or paar["ref"].sum()==0:
-        return pd.Series({"Werte verglichen":n, "Fehlende Werte": fehlend})
-    
-    d = paar["lag"]-paar["ref"]
+
+    # Zeitpunkte, an denen mindestens ein Lag einen Wert hat
+    irgendein_lag = (alle_lags.notna().any(axis=1)
+                     .reindex(alle.index, fill_value=False))
+    # erwartet: Referenz vorhanden und kein Importproblem (nicht alle Lags leer)
+    erwartet = alle["ref"].notna() & irgendein_lag
+    soll = int(erwartet.sum())
+    fehlend = int((alle["lag"].isna() & erwartet).sum())
+    anteil = round(fehlend / soll * 100, 2) if soll else None
+
+    if n == 0 or paar["ref"].sum() == 0:
+        return pd.Series({"Werte verglichen [Anzahl 1/4 h]": n,
+                          "Fehlende Werte": fehlend,
+                          "Anteil": anteil})
+
+    d = paar["lag"] - paar["ref"]
     ref_summe = paar["ref"].sum()
     
     return pd.Series({
         #Anzahl Werte die verglichen wurden
         "Werte verglichen [Anzahl 1/4 h]":n,
-        #Wie viele Werte fehlen --> Anpassen!!!!!!!!!!!!
+        #Wie viele Werte fehlen 
         "Fehlende Werte":fehlend,
         #Anteil der fehlenden Werte
-        "Anteil": round(fehlend/soll*100,2),
+        "Anteil": round(fehlend/len(alle["ref"])*100,2),
         #Energie LGS / EGS im Zeitintervall der vorhandenen Daten im Monatsvesand
         "Energie referenz [MWh]": ref_summe/4,
         #Summe an Abweichung von Zeitreihe zum Monatsversand
         "Energie-Differenz [MWh]": d.sum()/4,
-        #Prozentualer Unterschied der Summenabweichung zum Monatsversand
-        "Energie Bias": round(d.sum()/ref_summe*100,2),
         #Prozentualer Unterschied der absolten Abweichung gegenüber der Monatsversand-Summe
-        "WAPE": round(d.abs().sum() / ref_summe*100,2),
+        "Prozentuale Abweichung [%]": round(d.abs().sum() / ref_summe*100,2),
         #Wie viele Werte (Viertelstunden) sind grösser als 10% zum Monatslastgang --> oder Mindestleistung ergänzen!!
-        "Anzahl starke Ausreisser": int((d/paar["ref"]>0.1).sum())
+        #"Anzahl starke Ausreisser": int((d/paar["ref"]>0.1).sum())
         })
     
 
-"""test_lag = kennzahlen_versaende_lag(test["Messwerte_T-1"], test["Messwerte_Monatshistorie"])
+"""lag_spalten = [f"Messwerte_T-{i}" for i in range(1, 6)]
+alle_lags = test[lag_spalten]
+ref = test["Messwerte_Monatshistorie"]
 
 ergebnisse = {}
-for i in range(1,6):
-    ergebnisse[f'test_lag{i}'] = kennzahlen_versaende_lag(test[f"Messwerte_T-{i}"],test["Messwerte_Monatshistorie"])
-    
-tabelle = pd.DataFrame(ergebnisse).T
-print(tabelle)"""
+for i in range(1, 6):
+    ergebnisse[f"test_lag{i}"] = kennzahlen_versaende_lag(test[f"Messwerte_T-{i}"], ref, alle_lags)
+
+test_tabelle2 = pd.DataFrame(ergebnisse).T
+print(test_tabelle2)"""
     
     
 '''------------------------------------Funktionen für alle Strompool-EVU------------------------------------'''
@@ -189,17 +200,23 @@ def durchlauf_strompool_zusammenführung(basispfad,start,ende,spalte):
         ergebnisse[ordner.name] = df
     return ergebnisse
 
-daten_strompool = Path(r"Q:\04_Aktuelle Produkte+Dienstleistungen\Strompool\21_Automatisierung\01_Kurzfristprognose\Daten")
-startzeit = "01.07.2026 00:15:00"
-endzeit = "01.12.2026 00:00:00"
-richtung = "LGS"
 
 
-Zusammenführung_Strompool_LGS = durchlauf_strompool_zusammenführung(daten_strompool, startzeit, endzeit, richtung)
 
 
 
 '''------------ Auswertung Strompool Veränderung Lag Referenz (Erste Auswertung) ------------'''
+
+
+daten_strompool = Path(r"Q:\04_Aktuelle Produkte+Dienstleistungen\Strompool\21_Automatisierung\01_Kurzfristprognose\Daten")
+startzeit = "01.09.2026 00:15:00"
+endzeit = "01.12.2026 00:00:00"
+richtung = "LGS"
+
+Zusammenführung_Strompool = durchlauf_strompool_zusammenführung(daten_strompool, startzeit, endzeit, richtung)
+
+
+
 #Auswertung der prozentualen Abweichung pro Viertelstunde
 prozent_alle ={}
 #Auswertung der prozentualen Abweichung auf Summe des gesamte Zeitinterval
@@ -209,7 +226,7 @@ zfs_strompool_tag = {}
 #Auswertung der viertelstündlichen Abweichung 
 zfs_strompool_lastgang = {}
 
-for name, df in Zusammenführung_Strompool_LGS.items():
+for name, df in Zusammenführung_Strompool.items():
     if df.empty:
         print(f"{name} übersprungen: Keine Daten von ",startzeit," bis ", endzeit,"vorhanden")
         continue
@@ -231,27 +248,28 @@ for name, df in zfs_strompool_zi.items():
 #Zusammenfassung Deep Dive von allen EVU
 deep_dive_strompool = {}
 
-#Durchläuft alle Namen und DF pro EVU im Ordner
-for name, df in Zusammenführung_Strompool_LGS.items():
+"""#Durchläuft alle Namen und DF pro EVU im Ordner
+for name, df in Zusammenführung_Strompool.items():
     if df.empty:
         print(f"{name} übersprungen: Keine Daten von ",startzeit," bis ", endzeit,"vorhanden")
         continue
     deep_dive_evu = {}
     for i in range(1,6):
-        deep_dive_evu[f'test_lag{i}'] = kennzahlen_versaende_lag(df[f"Messwerte_T-{i}"],df["Messwerte_Monatshistorie"])
-    deep_dive_strompool[name] = pd.DataFrame(deep_dive_evu).T
-
-
-
+        deep_dive_evu[f'test_lag{i}'] = kennzahlen_versaende_lag(df[f"Messwerte_T-{i}"],df["Messwerte_Monatshistorie"],alle_lags)
+    deep_dive_strompool[name] = pd.DataFrame(deep_dive_evu).T"""
 
 
 from matplotlib.colors import LinearSegmentedColormap
+grenze = 5
+AMPEL = LinearSegmentedColormap.from_list("ampel", [
+    (0.0,          "#1a9641"),  # 0 %    grün
+    (0.2,          "#ffff66"),  # 1 %    orange
+    (1.0,          "#d7191c"),  # 5 %    dunkelrot
+])
 
-AMPEL = LinearSegmentedColormap.from_list(
-    "ampel", ["#1a9641", "#a6d96a", "#fdae61", "#d7191c"])
 def heatmap_abweichungen(name, df):
     daten = df.T  # jede Spalte wird eine horizontale Linie
-    grenze = 5  # Skala symmetrisch um 0
+
  
     fig, ax = plt.subplots(figsize=(12, 4))
     im = ax.imshow(daten, cmap=AMPEL, vmin=0, vmax=grenze, aspect="auto",
@@ -276,7 +294,7 @@ def heatmap_abweichungen(name, df):
 #Zusammenfassung Funktionen einzelne EVU
 #Grundlagen:
     # zusammenführung_lag --> Zusammenführen der Dateien Lag und Referenz Inputs(pfad, start, ende, spalte)
-    # dic = r"Q:\04_Aktuelle Produkte+Dienstleistungen\Strompool\21_Automatisierung\01_Kurzfristprognose\Daten\VP_Youtility_LOCALNET_AG-ST"
+    # dic = r"Q:\04_Aktuelle Produkte+Dienstleistungen\Strompool\21_Automatisierung\01_Kurzfristprognose\Daten\Burgdorf"
     # test = zusammenführung_lag(dic,"01.07.2026 00:15:00", "01.09.2026 00:00:00", "LGS")
     # test_egs = zusammenführung_lag(dic,"06.08.2026 00:15:00", "01.09.2026 00:00:00", "EGS")
     
@@ -286,11 +304,6 @@ def heatmap_abweichungen(name, df):
     
 
 
-daten_strompool = Path(r"Q:\04_Aktuelle Produkte+Dienstleistungen\Strompool\21_Automatisierung\01_Kurzfristprognose\Daten")
-startzeit = "01.07.2026 00:15:00"
-endzeit = "01.12.2026 00:00:00"
-richtung = "LGS"
-
 Zusammenführung_Strompool = durchlauf_strompool_zusammenführung(daten_strompool, startzeit, endzeit, richtung)
 
 #Zusammenfassung Deep Dive von allen EVU
@@ -299,17 +312,19 @@ deep_dive_strompool = {}
 #Durchläuft alle Namen und DF pro EVU im Ordner
 for name, df in Zusammenführung_Strompool.items():
     if df.empty:
-        print(f"{name} übersprungen: Keine Daten von ",startzeit," bis ", endzeit,"vorhanden")
+        print(f"{name} übersprungen: Keine Daten von {startzeit} bis {endzeit} vorhanden")
         continue
+    alle_lags = df[[f"Messwerte_T-{i}" for i in range(1, 6)]]
     deep_dive_evu = {}
-    for i in range(1,6):
-        deep_dive_evu[f'test_lag{i}'] = kennzahlen_versaende_lag(df[f"Messwerte_T-{i}"],df["Messwerte_Monatshistorie"])
+    for i in range(1, 6):
+        deep_dive_evu[f"test_lag{i}"] = kennzahlen_versaende_lag(
+            df[f"Messwerte_T-{i}"], df["Messwerte_Monatshistorie"], alle_lags)
     deep_dive_strompool[name] = pd.DataFrame(deep_dive_evu).T
 
 
 "Grafik für alle erstellen lassen"
 #Soll die Grafik gespeichert werden oder nicht?
-grafik_speichern = True
+grafik_speichern = False
 heute = pd.Timestamp.today().strftime("%Y%m%d") 
 
 for name, df in zfs_strompool_tag.items():
@@ -326,10 +341,13 @@ for name, df in zfs_strompool_tag.items():
         print("Gespeichert:", datei)
 
 
+#Test-Grafik für ein EVU
+
+#heatmap_abweichungen("Adelboden", zfs_strompool_tag["Adelboden"])
 
 #Test, ob alles LGS Zeitreihen sind, sprich immer zuerst die EGS kommt
 
-for name, df in Zusammenführung_Strompool_LGS.items():
+for name, df in Zusammenführung_Strompool.items():
     plt.figure(figsize=(15, 5))
     plt.plot(df.index,df["Messwerte_T-1"],linewidth=0.5)
     plt.xlabel("Zeit")
